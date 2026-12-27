@@ -24,6 +24,7 @@ class CheckboxEntry:
     section: str
     body: str
     checked: bool
+    in_generated_section: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,65 +127,75 @@ def iter_checkbox_entries(markdown: str) -> list[CheckboxEntry]:
                 section=current_section,
                 body=checkbox_match.group("body").strip(),
                 checked=checkbox_match.group("mark") != " ",
+                in_generated_section=in_carry_over_section or in_catchup_block,
             )
         )
 
     return entries
 
 
+@dataclass(slots=True)
+class _TaskState:
+    entry: CheckboxEntry
+    checked_during_week: bool = False
+
+
+class _TaskHistory:
+    """Track the latest checkbox state in first-seen order."""
+
+    def __init__(self) -> None:
+        self.tasks: list[_TaskState] = []
+        self._by_body: dict[str, dict[str, _TaskState]] = {}
+
+    def add_note(self, markdown: str, *, in_review_week: bool = False) -> None:
+        for entry in iter_checkbox_entries(markdown):
+            sections = self._by_body.setdefault(entry.body, {})
+            task = sections.get(entry.section)
+
+            # A handwritten completion in a new section can move a single open
+            # task. Generated lists already preserve the original section.
+            if (
+                task is None
+                and entry.checked
+                and not entry.in_generated_section
+                and len(sections) == 1
+            ):
+                previous = next(iter(sections.values()))
+                if not previous.entry.checked:
+                    task = sections.pop(previous.entry.section)
+
+            if task is None:
+                task = _TaskState(entry)
+                self.tasks.append(task)
+            else:
+                task.entry = entry
+            sections[entry.section] = task
+            if in_review_week and entry.checked:
+                task.checked_during_week = True
+
+    def unchecked(self) -> dict[str, list[str]]:
+        grouped: dict[str, list[str]] = {}
+        for task in self.tasks:
+            if not task.entry.checked:
+                grouped.setdefault(task.entry.section, []).append(task.entry.body)
+        return grouped
+
+
 def collect_unchecked_tasks(markdown: str) -> dict[str, list[str]]:
-    """Return unchecked checkbox items grouped by note section title.
-
-    Latest checkbox state wins per task body within the note.
-    """
-    latest_states: dict[str, tuple[str, bool, int]] = {}
-
-    for index, entry in enumerate(iter_checkbox_entries(markdown)):
-        prior_state = latest_states.get(entry.body)
-        first_seen_index = prior_state[2] if prior_state is not None else index
-        latest_states[entry.body] = (entry.section, entry.checked, first_seen_index)
-
-    grouped: dict[str, list[str]] = {}
-    unresolved_entries = sorted(
-        (
-            (first_seen_index, section, body)
-            for body, (section, checked, first_seen_index) in latest_states.items()
-            if not checked
-        ),
-        key=lambda item: item[0],
-    )
-    for _index, section, body in unresolved_entries:
-        grouped.setdefault(section, []).append(body)
-
-    return grouped
+    """Return unchecked checkbox items grouped by note section title."""
+    history = _TaskHistory()
+    history.add_note(markdown)
+    return history.unchecked()
 
 
 def scan_catchup_tasks_from_notes(notes: list[PriorNote]) -> CatchupScanResult:
-    latest_states: dict[str, tuple[str, bool, int]] = {}
-    entry_index = 0
-
+    history = _TaskHistory()
     for note in notes:
-        for entry in iter_checkbox_entries(note.path.read_text(encoding="utf-8")):
-            prior_state = latest_states.get(entry.body)
-            first_seen_index = prior_state[2] if prior_state is not None else entry_index
-            latest_states[entry.body] = (entry.section, entry.checked, first_seen_index)
-            entry_index += 1
-
-    grouped: dict[str, list[str]] = {}
-    unresolved_entries = sorted(
-        (
-            (first_seen_index, section, body)
-            for body, (section, checked, first_seen_index) in latest_states.items()
-            if not checked
-        ),
-        key=lambda item: item[0],
-    )
-    for _index, section, body in unresolved_entries:
-        grouped.setdefault(section, []).append(body)
+        history.add_note(note.path.read_text(encoding="utf-8"))
 
     return CatchupScanResult(
         scanned_files_count=len(notes),
-        grouped_tasks=grouped,
+        grouped_tasks=history.unchecked(),
         scanned_start=notes[0].note_date if notes else None,
         scanned_end=notes[-1].note_date if notes else None,
     )
@@ -297,39 +308,20 @@ def compute_weekly_review(notes_dir: Path, week: WeekRange) -> WeeklyReviewResul
     """
     all_notes = list_dated_notes(notes_dir, before=week.cutoff + timedelta(days=1))
 
-    # Per-task tracking: (section, checked, checked_during_week, first_seen_idx)
-    task_states: dict[str, tuple[str, bool, bool, int]] = {}
-    entry_index = 0
-
+    history = _TaskHistory()
     for note in all_notes:
-        note_in_week = note.note_date >= week.monday
-        for entry in iter_checkbox_entries(note.path.read_text(encoding="utf-8")):
-            prior = task_states.get(entry.body)
-            first_seen = prior[3] if prior else entry_index
-            prior_checked_during_week = prior[2] if prior else False
-            checked_during_week = prior_checked_during_week or (note_in_week and entry.checked)
-            task_states[entry.body] = (
-                entry.section,
-                entry.checked,
-                checked_during_week,
-                first_seen,
-            )
-            entry_index += 1
+        history.add_note(
+            note.path.read_text(encoding="utf-8"), in_review_week=note.note_date >= week.monday
+        )
 
     done: dict[str, list[str]] = {}
-    open_tasks: dict[str, list[str]] = {}
-
-    sorted_tasks = sorted(task_states.items(), key=lambda item: item[1][3])
-
-    for body, (section, checked, checked_during_week, _) in sorted_tasks:
-        if checked and checked_during_week:
-            done.setdefault(section, []).append(body)
-        elif not checked:
-            open_tasks.setdefault(section, []).append(body)
+    for task in history.tasks:
+        if task.entry.checked and task.checked_during_week:
+            done.setdefault(task.entry.section, []).append(task.entry.body)
 
     return WeeklyReviewResult(
         week=week,
         done=done,
-        open=open_tasks,
+        open=history.unchecked(),
         scanned_files_count=len(all_notes),
     )

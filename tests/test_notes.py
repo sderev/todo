@@ -97,6 +97,62 @@ def test_collect_unchecked_tasks_uses_latest_state_within_same_note() -> None:
     assert grouped == {"Ops": ["Reply to NOC"]}
 
 
+def test_carry_over_keeps_identical_tasks_in_different_sections() -> None:
+    markdown = """## Tickets
+- [ ] Reply to vendor
+
+## Procurement
+- [ ] Reply to vendor
+"""
+    expected = {"Tickets": ["Reply to vendor"], "Procurement": ["Reply to vendor"]}
+    assert collect_unchecked_tasks(markdown) == expected
+    assert collect_unchecked_tasks(markdown + "\n## Other\n- [x] Reply to vendor\n") == expected
+
+
+def test_checking_a_generated_copy_only_completes_its_section() -> None:
+    tasks = {"Tickets": ["Reply to vendor"], "Procurement": ["Reply to vendor"]}
+    carry = render_carry_over(date(2026, 3, 9), tasks, bullet_marker="-")
+    catchup = render_catchup_block(tasks, bullet_marker="-")
+
+    for note in (carry, catchup):
+        for checked, remaining in (("Tickets", "Procurement"), ("Procurement", "Tickets")):
+            edited = note.replace(f"### {checked}\n\n- [ ]", f"### {checked}\n\n- [x]")
+            assert collect_unchecked_tasks(edited) == {remaining: ["Reply to vendor"]}
+
+
+def test_catchup_keeps_the_other_section_open_across_notes(tmp_path: Path) -> None:
+    (tmp_path / "2026-03-08.md").write_text("## Tickets\n- [ ] Reply to vendor\n", encoding="utf-8")
+    (tmp_path / "2026-03-09.md").write_text(
+        "## Procurement\n- [ ] Reply to vendor\n", encoding="utf-8"
+    )
+    (tmp_path / "2026-03-10.md").write_text(
+        "## Procurement\n- [x] Reply to vendor\n", encoding="utf-8"
+    )
+
+    result = scan_catchup_tasks(tmp_path, before=date(2026, 3, 11))
+    assert result.grouped_tasks == {"Tickets": ["Reply to vendor"]}
+
+
+def test_review_tracks_same_text_in_two_sections_independently(tmp_path: Path) -> None:
+    (tmp_path / "2026-03-08.md").write_text(
+        "## Tickets\n- [ ] Reply to vendor\n\n## Procurement\n- [ ] Reply to vendor\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "2026-03-09.md").write_text("## Tickets\n- [x] Reply to vendor\n", encoding="utf-8")
+    week = iso_week_range_from_week(2026, 11)
+    result = compute_weekly_review(tmp_path, week)
+    assert result.done == {"Tickets": ["Reply to vendor"]}
+    assert result.open == {"Procurement": ["Reply to vendor"]}
+
+    (tmp_path / "2026-03-10.md").write_text("## Tickets\n- [ ] Reply to vendor\n", encoding="utf-8")
+    reopened = compute_weekly_review(tmp_path, week)
+    assert reopened.done == {}
+    assert reopened.open == {
+        "Tickets": ["Reply to vendor"],
+        "Procurement": ["Reply to vendor"],
+    }
+
+
 def test_collect_unchecked_tasks_uses_latest_state_when_task_moves_sections() -> None:
     markdown = """# 2026-03-06
 

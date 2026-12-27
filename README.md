@@ -57,6 +57,11 @@ Section context (`## ...` headings) is preserved. Tasks before any heading
 are grouped under `General`. When a carry-over section is carried again on a
 later day, the original section names are kept.
 
+If you open `Reply to vendor` under both `Tickets` and `Procurement`,
+carry-over, catch-up, and weekly review keep the two tasks separate.
+If there is just one matching task and it is open, a handwritten check
+in a new section still counts as moving and completing that task.
+
 Controlled by the `carry_over_mode` config key:
 
 * `auto` -- always copy (default).
